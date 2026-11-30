@@ -57,6 +57,9 @@ def main():
     s.add_argument("--capital", type=float, required=True, help="settled cash the sleeve may use tonight")
     s.add_argument("--prices", default="", help="SYM=price,... (Robinhood quotes; fund prices = ask)")
     s.add_argument("--no-fetch", action="store_true")
+    s.add_argument("--split", choices=["thirds", "active"], default="active",
+                   help="thirds: each leg gets capital/3; active: capital is split among the legs above their 200-day")
+    s.add_argument("--max-stress", type=float, default=MAX_STRESS_LOSS, help="stress-loss cap in dollars")
     s.add_argument("--test-last-day", action="store_true", help="dry run: treat the last cached day as today")
     a = ap.parse_args()
     today = datetime.datetime.now(NY).date()
@@ -67,11 +70,14 @@ def main():
         for idx, fund in LEGS:
             yfetch.save(idx, "1d", yfetch.fetch_bars(idx, "1d", "1mo"))
     legs, stress = [], 0.0
+    sigs = []
     for idx, fund in LEGS:
         p = px.get(idx) or live_price(idx)
-        sig = leg_signal(idx, p, today)
+        sigs.append((idx, fund, leg_signal(idx, p, today)))
+    n_slots = 3 if a.split == "thirds" else max(1, sum(1 for _, _, g in sigs if g["above"]))
+    for idx, fund, sig in sigs:
         fp = px.get(fund) or live_price(fund)
-        dollars = a.capital / 3 * sig["exposure"] / 3
+        dollars = a.capital / n_slots * sig["exposure"] / 3
         shares = int(round(dollars / fp))
         gap = max(WORST_GAP[idx], 5 * sig["sigma20"])
         loss = shares * fp * 3 * gap
@@ -84,8 +90,8 @@ def main():
         big["stress_loss"] = round(big["shares"] * big["fund_price"] * 3 * big["stress_gap"], 2)
     stress = sum(l["stress_loss"] for l in legs)
     scale = 1.0
-    if stress > MAX_STRESS_LOSS:
-        scale = MAX_STRESS_LOSS / stress
+    if stress > a.max_stress:
+        scale = a.max_stress / stress
         for leg in legs:
             leg["shares"] = int(leg["shares"] * scale)
             leg["stress_loss"] = round(leg["shares"] * leg["fund_price"] * 3 * leg["stress_gap"], 2)
@@ -93,14 +99,15 @@ def main():
     plan = {"date": today.isoformat(), "made_at": datetime.datetime.now(NY).isoformat(timespec="seconds"),
             "capital": a.capital, "legs": legs, "cost": round(total, 2),
             "stress_loss": round(sum(l["stress_loss"] for l in legs), 2), "scaled": scale < 1.0,
-            "verdict": "PASS" if sum(l["stress_loss"] for l in legs) <= MAX_STRESS_LOSS and total <= a.capital + 0.01 else "BLOCK"}
+            "split": a.split, "max_stress": a.max_stress,
+            "verdict": "PASS" if sum(l["stress_loss"] for l in legs) <= a.max_stress and total <= a.capital + 0.01 else "BLOCK"}
     Path("trader").mkdir(exist_ok=True)
     json.dump(plan, open("trader/overnight_plan.json", "w"), indent=1)
     for l in legs:
         state = f"HOLD {l['shares']} {l['fund']} @ ~{l['fund_price']:.2f} (${l['shares']*l['fund_price']:.0f}, {l['exposure']:.2f}x)" if l["shares"] else "cash"
         print(f"{l['index']}: {l['price']:.2f} vs 200-day {l['sma200']:.2f} ({l['pct_vs_sma']:+.2f}%), "
               f"overnight vol {100*l['sigma20']:.2f}% -> {state}; stress loss ${l['stress_loss']:.0f}")
-    print(f"Total ${plan['cost']:.2f} of ${a.capital:.2f}; stress loss ${plan['stress_loss']:.2f} (limit $100){' after scaling' if scale < 1 else ''} -> {plan['verdict']}")
+    print(f"Total ${plan['cost']:.2f} of ${a.capital:.2f}; stress loss ${plan['stress_loss']:.2f} (limit ${a.max_stress:.0f}){' after scaling' if scale < 1 else ''} -> {plan['verdict']}")
     print("Wrote trader/overnight_plan.json. Nothing was placed.")
 
 
